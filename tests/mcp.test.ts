@@ -188,6 +188,7 @@ describe("handleMcp", () => {
         "set_want_to_make",
         "shopping_add_item",
         "shopping_remove_item",
+        "shopping_set_category",
         "shopping_set_checked",
         "update_recipe",
       ].sort()
@@ -205,8 +206,8 @@ describe("handleMcp", () => {
 });
 
 describe("TOOL_DEFS", () => {
-  test("phase 1+2+v2 has 26 tools", () => {
-    expect(TOOL_DEFS.length).toBe(26);
+  test("phase 1+2+v2 has 27 tools", () => {
+    expect(TOOL_DEFS.length).toBe(27);
   });
 });
 
@@ -800,6 +801,24 @@ describe("v2 write / destructive tools", () => {
     expect(await e.WHISK_KV.get("recipe:r_bbb", "json")).toBeNull();
     const idx = (await e.WHISK_KV.get("recipes:index", "json")) as { id: string }[];
     expect(idx.find((x) => x.id === "r_bbb")).toBeUndefined();
+  });
+
+  test("shopping_add_item categorises items and shopping_set_category updates them", async () => {
+    const e = v2Env();
+    const auto = JSON.parse((await callTool("shopping_add_item", { name: "baby spinach" }, e)).content[0]!.text);
+    expect(auto.item.category).toBe("produce");
+    const given = JSON.parse((await callTool("shopping_add_item", { name: "tofu", category: "Dairy" }, e)).content[0]!.text);
+    expect(given.item.category).toBe("dairy");
+    const bogus = JSON.parse((await callTool("shopping_add_item", { name: "greek yogurt", category: "aisle 9" }, e)).content[0]!.text);
+    expect(bogus.item.category).toBe("dairy");
+    const set = JSON.parse((await callTool("shopping_set_category", { itemId: given.item.id, category: "pantry" }, e)).content[0]!.text);
+    expect(set).toMatchObject({ ok: true, category: "pantry" });
+    const bad = await callTool("shopping_set_category", { itemId: given.item.id, category: "aisle 9" }, e);
+    expect(bad.isError).toBe(true);
+    const missing = await callTool("shopping_set_category", { itemId: "nope" }, e);
+    expect(missing.isError).toBe(true);
+    const list = (await e.WHISK_KV.get("shopping:current", "json")) as { items: { id: string; category: string }[] };
+    expect(list.items.find((i) => i.id === given.item.id)!.category).toBe("pantry");
   });
 
   test("shopping_add_item / set_checked / remove_item", async () => {

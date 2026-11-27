@@ -10,6 +10,8 @@ import { mutateRecipeIndex, patchRecipeIndex, updateIndexEntry, type IndexEntryB
 import { DEFAULT_DISCOVER_CONFIG } from "./discover-config";
 import { MAX_PHOTO_BYTES, normalizePhotoType, storePhoto } from "./photo-store";
 import { isSafeFetchUrl, safeFetch } from "./ssrf";
+import { categorizeIngredient } from "../../src/lib/categories";
+import type { ShoppingCategory } from "../../src/types";
 
 export type ToolDef = {
   name: string;
@@ -83,6 +85,17 @@ const MEAL_SLOTS: MealSlot[] = [
   "dessert",
   "extra",
 ];
+
+const SHOPPING_CATEGORIES: ShoppingCategory[] = [
+  "produce", "dairy", "meat", "pantry", "snacks", "frozen", "bakery", "beverages", "other",
+];
+
+function shoppingCategoryFor(name: string, requested: unknown): ShoppingCategory {
+  if (typeof requested === "string" && (SHOPPING_CATEGORIES as string[]).includes(requested.trim().toLowerCase())) {
+    return requested.trim().toLowerCase() as ShoppingCategory;
+  }
+  return categorizeIngredient(name);
+}
 
 export const TOOL_DEFS: ToolDef[] = [
   {
@@ -336,7 +349,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: "shopping_add_item",
     description:
-      "Append an item to shopping:current. Provide name or text; optional qty (→ amount) and notes.",
+      "Append an item to shopping:current. Provide name or text; optional qty (→ amount), notes and category. Without a valid category the item is auto-categorised from its name, like recipe ingredients.",
     inputSchema: {
       type: "object",
       properties: {
@@ -344,7 +357,21 @@ export const TOOL_DEFS: ToolDef[] = [
         text: { type: "string", description: "Alias for name" },
         qty: { type: "string", description: "Optional quantity/amount" },
         notes: { type: "string" },
+        category: { type: "string", enum: SHOPPING_CATEGORIES, description: "Optional aisle; auto-detected from the name when omitted" },
       },
+    },
+  },
+  {
+    name: "shopping_set_category",
+    description:
+      "Set the category (aisle) of a shopping:current item by itemId. Omit category to re-run auto-categorisation from the item name.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        itemId: { type: "string" },
+        category: { type: "string", enum: SHOPPING_CATEGORIES },
+      },
+      required: ["itemId"],
     },
   },
   {
@@ -597,6 +624,8 @@ export async function callTool(
         return await toolDeleteRecipe(args, env, actor);
       case "shopping_add_item":
         return await toolShoppingAddItem(args, env, actor);
+      case "shopping_set_category":
+        return await toolShoppingSetCategory(args, env, actor);
       case "shopping_set_checked":
         return await toolShoppingSetChecked(args, env, actor);
       case "shopping_remove_item":
@@ -1428,7 +1457,7 @@ async function toolShoppingAddItem(
     id: `s_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
     name: nameRaw,
     ...(qty ? { amount: qty } : {}),
-    category: "other",
+    category: shoppingCategoryFor(nameRaw, args.category),
     checked: false,
     addedBy: "manual",
     addedByUser: actor.name,
@@ -1478,6 +1507,31 @@ async function toolShoppingSetChecked(
     checked: args.checked,
     ...actorMeta(actor),
   });
+}
+
+async function toolShoppingSetCategory(
+  args: Record<string, unknown>,
+  env: McpToolEnv,
+  actor: McpActor
+) {
+  const itemId = typeof args.itemId === "string" ? args.itemId.trim() : "";
+  if (!itemId) return textResult({ error: "itemId required", ...actorMeta(actor) }, true);
+  if (args.category !== undefined && !(SHOPPING_CATEGORIES as unknown[]).includes(args.category)) {
+    return textResult({ error: `category must be one of ${SHOPPING_CATEGORIES.join(", ")}`, ...actorMeta(actor) }, true);
+  }
+  const list = await loadShopping(env);
+  const current = (list.items ?? []).find((i) => i.id === itemId);
+  if (!current) {
+    return textResult({ error: "Item not found", itemId, ...actorMeta(actor) }, true);
+  }
+  const category = shoppingCategoryFor(current.name, args.category);
+  const updated: ShoppingList = {
+    id: list.id || "current",
+    items: list.items.map((i) => (i.id === itemId ? { ...i, category } : i)),
+    updatedAt: new Date().toISOString(),
+  };
+  await env.WHISK_KV.put("shopping:current", JSON.stringify(updated));
+  return textResult({ ok: true, itemId, category, ...actorMeta(actor) });
 }
 
 async function toolShoppingRemoveItem(
